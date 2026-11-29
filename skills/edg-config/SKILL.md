@@ -43,7 +43,7 @@ Match user request features to example directories:
 | Batch inserts | `batch/` |
 | Transactions | `transaction/` |
 | Background workers | `workers/` |
-| Event-driven hooks (HTTP/Kafka) | `hooks/http`, `hooks/kafka` |
+| Measuring a schema change mid-run (before/after an index) | `queries/` |
 | Staged workloads | `stages/`, `stages_run_weights/` |
 | Several client classes at once (OLTP + reporting + background) | `stage_groups/` |
 | Signal-driven QPS (load shaped by a curve) | `qps_shapes/` |
@@ -234,7 +234,7 @@ Write top-level blocks in this order (what `edg fmt` produces, so a generated co
 
 ```
 include, import, csv, sim, let, expr, target, seq / signal / season, ref, object, tree,
-template, complete, workers, up, seed, stages, weights, init, run, stats,
+complete, workers, up, seed, queries, stages, weights, init, run, stats,
 deseed, down, expect, mutate
 ```
 
@@ -291,7 +291,7 @@ Repeats of the same block kind keep the order you write them in.
 - Available metrics: `tpm`, `error_rate`, `error_count`, `success_count`, `retry_count`, `retry_rate`, `query_name.p50`, `query_name.p95`, `query_name.p99`, `query_name.avg`, `query_name.qps`, `query_name.errors`, `query_name.retry_count`, `query_name.retry_rate`
 - Queries can suppress errors from expectations with `suppress_errors: true` option
 - Queries can use the `retries: { max: N }` option for automatic retry on transient errors
-- **Inline assertions** use the `assert` query option for fail-fast checks during `run`:
+- **Inline assertions** use the `assert` query option for fail-fast checks on a `run` item or a group query; a failure cancels the run. No other section evaluates it:
   ```edg
   run {
     seed_users (assert: cnt > 0)
@@ -300,6 +300,7 @@ Repeats of the same block kind keep the order you write them in.
   }
   ```
 - `assert` can reference per-query metrics (`success_count`, `error_count`, `error_rate`, `retry_count`, `retry_rate`, `avg`, `p50`, `p95`, `p99`, `qps`), returned row columns (first row), and globals
+- In a **group**, `assert` checks the state a stage is about to measure, and a failure stops the run before any measurement starts: `check(type: query, assert: pending == 0) \`SELECT count(*) AS pending FROM event WHERE category IS NULL\``. The metrics count that query's own executions - one, unless it carries `until`, in which case it asserts every iteration
 
 ### Mutations
 - Use `mutate` to inject controlled data-quality bugs into **run queries only** - seed queries are usually batched, and one bad row fails the whole batch (edg rejects a mutation on a batched query).
@@ -388,7 +389,6 @@ Repeats of the same block kind keep the order you write them in.
 - `complete(tool_name, prompt)` for LLM-generated structured data via tool calling. Returns a map; access fields with `.field`. Define tools in a top-level `complete { tool name(...) { ... } }` block. Use `locals` to call once per row and access multiple fields. Retries up to 3 times on missing/invalid tool calls, validates response types against schema. 120s per-request timeout. Requires `--complete-api-key` or `EDG_COMPLETE_API_KEY`. Configure endpoint with `--complete-url`, model with `--complete-model`. Any OpenAI-compatible API works (Ollama, vLLM, etc.)
 - `complete_array(tool_name, prompt, count)` for generating N structured items in a single LLM call. Returns `[]map`; use with `ref_each(local(...))` to iterate. Tool schema auto-wrapped in array request. Memoized by (tool, prompt, count). Same config flags as `complete()`
 - `global_iter()` for a monotonic iteration counter shared across all workers. Increments with every query execution. Use with math functions and globals to make data change shape over the life of a workload (temporal patterns)
-- `hook('name')` for accessing a parsed body field by name inside hook query args. Requires `parse_body: json` on the hook
 - `signal('name')` for reading a pre-computed signal buffer at the current `iter()`. Define signals in the `signals` config section
 - `signal_at('name', index)` for reading a signal value at a specific index
 - `signal_correlated('name', lag, correlation)` for a correlated value with lag and noise. Lag can be an integer (iterations) or duration string (`'2h'`) if the signal was defined with `from`/`to`/`interval`. Correlation ranges from -1 to 1 (1.0 = exact copy, 0.0 = random noise around signal mean)
@@ -913,45 +913,84 @@ Repeats of the same block kind keep the order you write them in.
   }
   ```
 
-### Hooks
-- Use the `hooks` section for event-driven listeners that run alongside the main workload
-- Each hook is a named handler that listens for events (HTTP requests or Kafka messages) and runs queries when events arrive
-- Two hook types: `kafka` (consumer) and `http` (endpoint)
-- Each hook gets its own goroutine and environment (like workers)
-- Hook results appear in stats, Prometheus metrics, and expectations
-- In staged mode, hooks run for the entire duration across all stages
-
-**Body parsing:**
-- `parse_body: "json"` auto-parses the JSON body into a map. Parsed fields are accessible via `hook('field_name')` in query args
-- `__meta__` is available in query arg expressions for transport metadata:
-  - **Kafka**: `key`, `topic`, `partition`, `offset`, `headers` (map)
-  - **HTTP**: `method`, `path`, `headers` (map)
-
-**Key function:**
-- `hook('name')` - access a parsed body field by name in query args
-
-**Example:**
-```edg
-hooks {
-  orders(type: kafka, brokers: "127.0.0.1:9092", topic: "orders", group: "edg-orders", parse_body: "json") {
-    insert_order `INSERT INTO orders (id, amount) VALUES ($1, $2)`
-      (hook('order_id'), hook('amount'))
+### Queries block (definitions and groups)
+- The `queries` block holds **definitions, not work**: nothing in it runs where it's written. A name followed by `{` is a **group** - an ordered set run start to finish on one worker. Any other name is a **single reusable query**. Both are called the same two ways: a **call site** names one with `query:` (anywhere a query goes - `up`, `seed`, `deseed`, `down`, `init`, `run`, `workers`; `stats` takes a single only, since a stats query is one gauge polled on a rate), and a **stage boundary** names one with `before:` or `after:`
+- **Where a definition runs decides whether it's measured, not what it is.** At a boundary nothing reports - no row, no chart, no expectation handle - and nothing else runs while it does, so that's where the work that sets a measurement up or clears it away goes: add an index, backfill a column, turn a setting on, check a precondition holds. It's the only place that can change the database *between* two measurements. In a lane everything reports, group or not
+- Reach for it when the user wants to measure the *effect of a change* on a workload - "how much does this index help", "what does this setting cost" - rather than compare two things side by side. One table, one seed, two measurements of it:
+  ```edg
+  queries {
+    add_index {
+      create(type: exec) `CREATE INDEX idx_event_category ON event (category)`
+    }
   }
 
-  payments(type: http, addr: "0.0.0.0:3030", method: "POST", path: "/payments", parse_body: "json") {
-    insert_payment `INSERT INTO payments (id, amount) VALUES ($1, $2)`
-      (hook('payment_id'), hook('amount'))
+  stages(isolate: true) {
+    baseline(workers: 8, duration: 2m)
+    indexed(workers: 8, duration: 2m, before: add_index, settle: 30s)
   }
-}
-```
 
-**Validation requirements:**
-- `type` must be `kafka` or `http`
-- `parse_body` is required (currently only `json` is supported)
-- Kafka hooks require `brokers`, `topic`, and `group`
-- HTTP hooks require `addr`, `method`, and `path`
-- All hooks require at least one query
-- Multiple HTTP hooks each get their own server on different `addr` values
+  run {
+    lookup(type: query) `SELECT id, payload FROM event WHERE category = $1::INT` (gen('number:1,50'))
+  }
+
+  expect {
+    index_halves_the_tail  indexed.lookup.p99 < baseline.lookup.p99 / 2
+  }
+  ```
+- A single definition needs a body and a name. Braces mean "a sequence", not "something a stage can call": one statement at a boundary is a single, written without them (`drop_index(type: exec) \`DROP INDEX ...\`` then `after: drop_index`)
+- `query: name` on any query takes that definition's statement and shape. The call site keeps its own name - that name is the stats row, the expectation handle and the isolate prefix:
+  ```edg
+  queries {
+    purge(type: exec) `DELETE FROM events WHERE created_at < now() - INTERVAL '30 days' LIMIT 1000`
+  }
+
+  run {
+    churn(query: purge, helper: true, until: affected() < 1000)
+  }
+  ```
+- A call site **inherits** `query`, `type`, `object`, `args`, `count`, `size`, `batch_format`, `prepared`, `locals`, `assert`, `rollback_if`, `print`, `post_print`, `retries`, `request_timeout`, `wait` - and wins wherever it sets one itself
+- `until`, `helper`, `ignore`, `chart_type` and `workers` are **call-site only**: a definition carrying one is an error, since it would apply to every call site at once. A group's queries are call sites themselves, so they carry their own `until`
+- A call site switching `type` to a batch form must bring its own `count` and `size` - the inherited ones were written for a query of a different shape. A definition may name another definition; a cycle is an error, and so is a group naming a group
+- A call site naming a **group** runs that group's queries in order where the call site sits. Nothing is inherited - there's no statement to inherit - so an option describing a statement (`type`, `object`, `args`, `count`, `size`, `batch_format`, `prepared`, `assert`, `rollback_if`, `retries`, `request_timeout`, `locals`, `print`, `post_print`, `workers`) is an error there. The call site owns its name plus `until`, `helper`, `ignore` and `wait`:
+  ```edg
+  run {
+    housekeeping(query: compact, helper: true)
+  }
+  ```
+- Its queries report as `call_site.query` (`housekeeping.purge`), one level below the lane prefix if there is one, and the call site has **no row of its own** - a row for the sequence beside rows for its queries would double-count the work in the table's total. Two `until`s can be in play and each means what it means there: one on a group query drains that query, one on the call site ends the lane
+- A group is **not a transaction**. Nothing rolls back the statements that already succeeded - use a `transaction` block where that's what the user wants
+- A group is **up-shaped, not run-shaped**: its queries run in declaration order, on one worker, each exactly once; nothing is weighted, random or concurrent. A query that fails stops the run, because the stage behind it was going to measure a world the group never finished building
+- A group query may carry `until`, where it repeats until the predicate holds and the group then moves on to the next query. That's what makes a batched backfill expressible as a group rather than as one statement that has to do the whole job at once:
+  ```edg
+  queries {
+    add_index_and_backfill {
+      create(type: exec) `CREATE INDEX CONCURRENTLY idx_event_category ON event (category)`
+      backfill(type: exec, until: affected() < 1000) `UPDATE event SET bucket = category % 10 WHERE bucket IS NULL LIMIT 1000`
+      refresh(type: exec) `ANALYZE event`
+    }
+  }
+  ```
+- `until` means something **smaller** in a group than in a `run` block. On a run item it ends the lane, and the stage ends once every lane carrying one has stopped. In a group there is no lane: the query just stops repeating. `affected()` behaves the same in both
+- `helper` is rejected on a group query - it exists to keep a run item out of the implicit mix, and a group query was never in one
+- A stage calls either kind with `before: name` - a group where the change takes several statements, a single where it takes one. It belongs on the **stage**, not on one of its groups: lanes all start together, so there is one boundary between them. A single at a boundary runs once and can't carry `until` (call-site only), so wrap it in braces to drain there
+- `after: name` is the other boundary, run once the stage's lanes have drained, and follows every rule `before` does. Use it for the change a stage *makes* rather than the one it measures - revert an index, reset a setting, clean up what the stage wrote: `indexed(duration: 2m, before: add_index, after: drop_index)`. Mostly it's the next stage's `before` written from the left, so prefer whichever names the stage the change belongs to; it's the only option on the **last stage**, where no later `before` exists, and for a stage that **reverts itself**. It runs however the stage ended (`duration` or `until`) and is skipped when the stage failed. There is no `after` counterpart to `settle` - nothing is measured after the lanes drain
+- The group runs **outside the stage's own clock**, between the previous stage's workers exiting and this stage's starting, so a ten-minute backfill doesn't eat a two-minute measurement window - and it has the database to itself while it runs
+- Give the stage that follows a group a `settle:` window. DDL routinely returns before its effect lands - a CockroachDB backfill continues in the background, nothing has re-planned, the new index's pages are cold - and without one those seconds land in the p99 the comparison turns on. `edg doctor` warns on a group stage that declares no settle
+- `settle` is **additive**, not carved out of `duration`: `duration: 2m, settle: 30s` runs load for 2m30s and reports the last 2m, so `duration` always means measured time. Load runs throughout the window and only its results are discarded - that's what warms the cache, which a sleep wouldn't. Row QPS is measured first result to last, so a discarded window doesn't dilute it
+- Settle for at least as long as any `ramp_duration` on the stage, or the measurement starts at partial concurrency. `settle` belongs on the **stage**, never a group - lanes share the window. A stage carrying `until` won't end inside its settle window: a predicate holding early is held back until the window closes, since stopping mid-settle would report an empty row. Not supported on cluster runs, which can't call groups anyway
+- At a boundary, group progress is logged (`group`, `group query drained` with its iteration count, `group done` with elapsed) rather than charted, and nothing appears in the stats tables. Called from a lane the same queries report as rows
+- Definition names must be unique and non-empty; query names must be unique within their group, though two groups may each declare a query of the same name. A `before`, `after` or `query:` naming something that isn't declared is an error
+- `queries` is merged by `include`, alongside `stages`; neither is namespaced by `import`
+
+**Isolating stage stats:**
+- Without `isolate`, every stage's work for a given query merges into one row, which is what a warmup/ramp/sustain/cooldown run wants: one p99 per query, not four. That is still the default
+- `stages(isolate: true)` gives each stage its own stats namespace, so a query run in stage `baseline` reports as `baseline.lookup` and an expectation addresses it the same way. That's what makes a before/after comparison expressible at all
+- It composes with groups: a grouped stage in an isolated block reports `stage.group.query`, addressed as `indexed.customers.lookup.p99`
+- Declared on the **block**, not on each stage. Half-isolated output - one stage namespaced, the rest pooled into a bare row - reads as a bug whichever way round it happens
+- An isolated stage name occupies a name of its own alongside globals, run items, group names and the built-in expectation metrics. edg rejects a config where one would shadow another, and rejects two isolated stages sharing a name
+- Each row's QPS is measured over the window that row was active, not over the whole run, so a stage that did 1000 qps for its third of the run reports 1000 rather than 333
+- **What a group can't fix**: the stage after it always runs second, with a warmer cache and a larger table. `settle` handles the transient the group leaves behind; nothing handles the order, because the change has to happen between the two measurements. The residual always flatters the second stage, so read a confirmed improvement as real and a marginal one as unproven - and where the margin is the point, run the config again with the stages the other way round
+- Prefer this over the twin-table pattern (two tables, one indexed, both queried concurrently) when the question is about a real table. Twin tables cost twice the schema and twice the data, and the two variants compete for the same buffer cache
 
 ### Stages
 - Define sequential workload phases with different worker counts and durations:
@@ -961,7 +1000,9 @@ hooks {
     steady(workers: 10, duration: 30s, qps: ramp(10, 100, 10s))
   }
   ```
-- Each stage is named by its identifier and takes `workers` and `duration`, plus optional `ramp_duration`, `qps`, and `weights`
+- Each stage is named by its identifier and takes `workers` and `duration`, plus optional `ramp_duration`, `qps`, `weights`, and `before`
+- `before: group_name` runs a [group](#queries-block-definitions-and-groups) once at the stage's boundary, before its lanes start - how a run changes the database between the stage that measured the old shape and the stage that measures the new one
+- The block itself takes one option, `isolate`, which gives each stage its own stats namespace. See *Hooks*
 - `qps` accepts a static integer (e.g. `qps: 1000`), `ramp(start, end, duration)` to move QPS linearly from `start` to `end` (e.g. `qps: ramp(10, 1000, 60s)` ramps from 10 to 1,000 QPS over 60 seconds), or `signal('name', peak: N)` to follow a signal buffer
 - `end` may be lower than `start`, which winds a stage down (e.g. `qps: ramp(900, 40, 90m)`). The ramp occupies the *first* `duration` of the stage and `end` is held for whatever remains, so `ramp()` is a transition into a stage, not a shape spanning it - use `signal()` for a rate that varies across the whole stage
 - Because the end value is held, a ramp much shorter than its stage leaves the run flat: `between_cuts(duration: 24h, qps: ramp(3, 25, 20m))` is a constant 25 qps for 23h40m of its 24h. A workload meant to peak needs several stages, one per leg of the curve. `edg doctor` reports any ramp finishing in under 5% of its stage
@@ -1046,7 +1087,7 @@ hooks {
   ```
 - Write the predicate **bare**, like `assert` and `rollback_if`. `until: "affected() < 1000"` is a string literal and fails to compile with "expected bool, but got string"
 - A lane whose weights can draw an `until` item is *primary*; one that can't is *background*. The stage ends when every primary lane has fired and cancels the background lanes with it - so the `traffic` lane above measures the latency the backfill causes and stops when there's no backfill left to measure. Two primary lanes in one stage each run to completion, so parallel drains don't cut each other short
-- Both options are rejected outside a `run` block and on a query nested inside a transaction. Put them on the transaction, whose `affected()` then covers every statement it ran:
+- `helper` is rejected outside a `run` block, `until` outside a `run` block or a [group](#queries-block-definitions-and-groups), and both on a query nested inside a transaction. Put them on the transaction, whose `affected()` then covers every statement it ran:
   ```edg
   run {
     transaction drain(helper: true, until: affected() < 1000) {
