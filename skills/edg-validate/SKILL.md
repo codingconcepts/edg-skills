@@ -6,7 +6,7 @@ user-invocable: true
 
 # edg Config Validator
 
-You validate edg workload configurations by running `edg validate` and interpreting the results.
+You validate edg workload configurations by running `edg validate config` and interpreting the results.
 
 ## Steps
 
@@ -28,8 +28,9 @@ You validate edg workload configurations by running `edg validate` and interpret
 
 3. **Run validation:**
    ```sh
-   edg validate --driver <driver> --config <path>
+   edg validate config --driver <driver> --config <path> --explain
    ```
+   `config` is a subcommand - `edg validate --config ...` without it just prints help and exits 0, which reads like a pass. `--explain` adds an explanation and a correct-syntax example to each error; use it by default, since that's usually most of the fix. (`edg validate license` is the other subcommand, for license keys.)
 
 4. **Interpret the output.** If validation fails, explain what went wrong and suggest a fix. Common issues include:
    - **Missing section**: A required section is missing from the config
@@ -91,7 +92,7 @@ You validate edg workload configurations by running `edg validate` and interpret
 | `unknown command "X": want CREATE, DROP, GET, SET, DEL or LIST` (test) | The test driver speaks six commands only; a Redis command such as `HSET` or `EVAL` was used | Rewrite as `SET`/`GET`, or switch to `--driver redis` |
 | `map "X" does not exist: CREATE it first` (test) | A query read or wrote a map with no `CREATE` in the `up` section, or `down` dropped it earlier in the run | Add `CREATE X` to `up`; use `DEL X *` rather than `DROP X` in `deseed` |
 | `SET takes a map, a key and at least one value` (test) | `SET` was given too few arguments - usually the map name was omitted | Write `SET <map> <key> <value>` |
-| `driver "X" requires a license` | One of the gated drivers (`oracle`, `mssql`, `dsql`, `spanner`) used without `--license` or `EDG_LICENSE` | Set `--license` flag or `EDG_LICENSE` env var with a valid pro license key |
+| `driver "X" requires a license` | One of the gated drivers (`oracle`, `mssql`, `dsql`, `spanner`) used without `--license` or `EDG_LICENSE` | Set `--license` flag or `EDG_LICENSE` env var with a valid pro license key. A pro key is tied to a machine: `edg activate` claims this one, `edg deactivate` releases it for another, and `edg validate license` checks a key without running anything |
 | `license does not include pro entitlement` | License key is valid but missing the pro entitlement | Upgrade license to include pro entitlement |
 | `mutation X: no run query named "Y"` | A `mutate` target names a query that isn't in the `run` section | Mutations apply to run queries only. Fix the name, or move the query into `run` |
 | `mutation X: query is exec_batch, and one mutated row fails the whole batch` | A `mutate` target names a batched query | Batching is a seed concern; mutate an unbatched `run` query instead |
@@ -104,4 +105,6 @@ You validate edg workload configurations by running `edg validate` and interpret
 | mutation report shows `wrong_error` | The row was refused, but by a different constraint than the one targeted | Another constraint caught the row first; aim at a column where the target constraint is the one that fires |
 | mutation report says `never fired` | Too short a run for the `rate`, or a `count` the run never reached | Raise `rate`, lower `count`, or run for longer |
 | DSL parse error at line N col M: expected X, got Y | Syntax error in `.edg` file | Check DSL syntax at the reported location - common issues: missing backticks around SQL, missing `{` after section keyword, unclosed parentheses |
-| DSL parse error: unknown query option "X" | Unrecognized option in query parentheses | Valid options: count, size, object, type, template, prepared, batch_format, ignore, request_timeout, workers, rollback_if, print, post_print, wait, rate, delay, assert, retries |
+| DSL parse error: unknown query option "X" | Unrecognized option in query parentheses | Valid options: assert, batch_format, count, delay, helper, ignore, object, post_print, prepared, print, query, rate, request_timeout, retries, rollback_if, size, target, type, until, until_timeout, wait, workers. `locals` is a block inside the query, not an option |
+| `X is only supported on a run block query` / `on a group query` / `on a workers block query` | An option used in a block that can't honour it | `rate` needs a `workers` or `stats` block, `delay` a `workers` block, `until` a `run` item or group query, `until_timeout` a group query only, and `helper` a run item. Move the query, or drop the option |
+| `X is not allowed on a query inside a transaction` | `retries`, `until`, `until_timeout`, `helper` or `target` on a statement inside a `transaction` | Put it on the transaction instead. `target` has no transaction form at all - one transaction commits on one connection, so it can't span databases |

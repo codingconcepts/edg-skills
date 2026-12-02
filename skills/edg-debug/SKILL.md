@@ -106,5 +106,5 @@ Conditional breakpoints and breakpoints by query name (function breakpoints) bot
 ```sh
 edg fuzz "<expression>"                            # what one expression produces, statistically
 edg stage --config <path> --format csv -o ./out    # every generated row, written to files
-edg validate --driver <driver> --config <path>     # whether the config is even valid
+edg validate config --driver <driver> --config <path>  # whether the config is even valid
 ```

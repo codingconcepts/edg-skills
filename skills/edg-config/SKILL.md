@@ -20,6 +20,7 @@ If the user doesn't specify a driver, default to `pgx`.
 
 ## Workflow
 
+0. **Check it isn't already in the box.** If the user names a standard benchmark (TPC-C, TPC-H, YCSB, sysbench, TATP, MovR, SEATS, CH-benCHmark, a bank or KV workload), say it ships and run it rather than writing one - see [Built-in workloads](#built-in-workloads). Hand-write one only when they want to change it. `edg template` prints a starter config to build on.
 1. **Read examples.** Before generating, read 1-2 relevant examples from `examples/` that match the target driver and feature complexity (see Example Grounding below).
 2. **Generate.** Write the config to a file (default: `workload.edg` in the working directory, or a user-specified path).
 3. **Validate.** Run `edg validate config --config <path>` and read the output.
@@ -64,12 +65,14 @@ Match user request features to example directories:
 | Sync pairs | `sync/` |
 | Compare benchmarks | `compare/` |
 | Groups of workloads across several databases | `nested_targets/` |
+| Lag or divergence between two databases | `replication_lag/` |
 | Distributed cluster | `cluster/` |
 | Vectors / embeddings | `vector/`, `embed/` |
 | Vector index recall | `vector_recall/` |
 | LLM structured generation | `llm/` |
 | Expectations / CI | `expectations/` |
 | Invoice line items | `invoice_lines/` |
+| Custom functions edg doesn't ship | `plugins/` |
 
 If the target driver doesn't have an example in that directory, read the `crdb.edg` version and adapt the SQL dialect.
 
@@ -157,7 +160,7 @@ run {
   insert_ride(count: 1000, size: 100)
     `INSERT INTO rides (lat, distance_km) __values__`
     let city = ref_weighted('data.cities', [556, 278, 139, 27])
-    let dist = lognorm(local('city').dist_mu, local('city').dist_sigma, local('city').dist_min, local('city').dist_max)
+    let dist = lognorm.float(local('city').dist_mu, local('city').dist_sigma, local('city').dist_min, local('city').dist_max, 2)
     (
       lat: uniform.int(local('city').lat_min, local('city').lat_max),
       distance_km: local('dist'),
@@ -273,6 +276,30 @@ Repeats of the same block kind keep the order you write them in.
 - A target's options are evaluated in the scope they were written in: the globals of the file declaring it, over those of the manifests above it. A manifest chain that leads back to itself is an error naming the chain
 - A target without `config` runs the workload declared alongside it, so the two styles mix. Two targets may name the same file, which is how you compare same-dialect databases
 - A target with no `config` and no workload to inherit is an error. A declaring config whose workload no target runs is only a warning, so commenting a target out never fails the rest
+
+#### Pipelines: `target` on a query
+
+- Everything above is a **comparison**: N targets, N independent streams of the same workload, side by side. A query carrying `target:` asks for something different - **one stream** whose statements each go where they name. Reach for it when the user describes one database *talking to* another: replication lag, read-your-write visibility, live divergence between two copies, moving or transforming rows from A into B
+  ```edg
+  target primary(url: env('PRIMARY_URL'))
+  target replica(url: env('REPLICA_URL'))
+
+  queries {
+    ryw {
+      write(target: primary, type: query) `INSERT INTO probe (id) VALUES ($1) RETURNING id` (uuid_v4())
+      poll(target: replica, type: query, until: affected() > 0, until_timeout: 30s, wait: 5ms, post_print: { key: 'lag_ms', value: elapsed('write') }) `SELECT id FROM probe WHERE id = $1` (ref_same('write').id)
+    }
+  }
+
+  run {
+    lag(query: ryw)
+  }
+  ```
+- **The rule: any query naming a `target` makes the whole config a pipeline.** No flag, no mode switch. A config where no query names one stays a comparison. The same keyword therefore selects a *stream* at the top level and a *connection* on a query
+- An unbound query runs against the **first declared target** - one rule for every section, so omission never means two different things in one file. A pipeline's `up`/`seed`/`deseed`/`down` run **once**, not once per target, so name the target on every lifecycle statement or the schema lands on the first database alone. `edg doctor` warns when you haven't
+- Each target brings its own driver and dialect, so a pipeline's sides can be different databases - placeholders are rewritten per the target a query is bound to, letting `?` and `$1` appear in one file
+- The write must **return rows** for a later query to chain off it: `ref_same('write')` reads a dataset registered from returned rows, so an `exec` registers nothing. Use `type: query` with `RETURNING` (or the dialect's equivalent)
+- `target` is **rejected inside a `transaction`** - one transaction commits on one connection, so it can't span databases - and `--target` can't narrow a pipeline, since there is only the one stream
 - Declaring one target doesn't change how the run executes; it just names the single stream so metrics and output say which database they came from. Declaring two or more runs them concurrently, one connection and one workload stream each
 - `up`, `seed`, `deseed`, `reseed`, `down` and `run` all drive **every** declared target, concurrently, reporting each failure against its target. `--target` narrows any of them to one, workload included
 - `--url` is ignored once a config declares targets
@@ -289,6 +316,7 @@ Repeats of the same block kind keep the order you write them in.
   }
   ```
 - Available metrics: `tpm`, `error_rate`, `error_count`, `success_count`, `retry_count`, `retry_rate`, `query_name.p50`, `query_name.p95`, `query_name.p99`, `query_name.avg`, `query_name.qps`, `query_name.errors`, `query_name.retry_count`, `query_name.retry_rate`
+- A `print`/`post_print` with a `key` adds its own namespace under the query: `query_name.key.count|min|max|avg|sum|p90|p95|p99`. That's how to gate on what an expression observed rather than how long the query took - `lag.poll.lag_ms.p99 < 500` for a read-your-write probe, where `lag.poll.p99` would be the poll's own latency. A key colliding with a built-in metric is dropped with a warning rather than shadowing it
 - Queries can suppress errors from expectations with `suppress_errors: true` option
 - Queries can use the `retries: { max: N }` option for automatic retry on transient errors
 - **Inline assertions** use the `assert` query option for fail-fast checks on a `run` item or a group query; a failure cancels the run. No other section evaluates it:
@@ -329,6 +357,7 @@ Repeats of the same block kind keep the order you write them in.
 - Every mutation reports its own verdict and exits non-zero on failure, with or without an `expect` block. A mutation that never fired also fails: a check that didn't happen shouldn't look like one that passed.
 - Mutations are opt-in. A config's `mutate` block is ignored unless the run passes `--mutate`, so an ordinary run stays clean.
 - `--mutate-spec 'null:insert_user.email,rate=0.01'` (repeatable) and `--mutate-random 5` (with `--rng-seed` for reproducibility) are opt-in on their own and replace the config's block for that run. They're mutually exclusive.
+- `--mutate-count` (default `5`) says how many operations each `--mutate-random` bug touches. Raise it when a short run would otherwise end before a bug ever fires; keep it low when you want one clean constraint probe rather than a soak.
 
 ### Query types
 - Use `type: exec` for INSERT, UPDATE, DELETE, TRUNCATE, DROP, CREATE
@@ -346,11 +375,11 @@ Repeats of the same block kind keep the order you write them in.
 - `gen('pattern')` for fake data using gofakeit patterns (e.g., `gen('email')`, `gen('firstname')`, `gen('number:1,100')`)
 - `regex('pattern')` for random strings matching a regex. RE2 syntax, so no lookarounds or backreferences. `*`, `+` and `{n,}` generate at most 10 repetitions; an explicit `{n,m}` is honoured as written, so prefer `[a-z]{5,12}` over `[a-z]+` when the length matters. Anchors (`^`, `$`, `\b`) are ignored. An unparseable pattern fails validation rather than generating
 - `uniform.int(min, max)` / `uniform.float(min, max, precision)` for uniform random numbers
-- `norm(mean, stddev, min, max)` / `norm.float(mean, stddev, min, max, precision)` for normal distribution
-- `zipf(s, v, max)` for hot-key / power-law workloads
-- `pareto(alpha, max)` for continuous power-law distribution (lower values dominate)
+- `norm.int(mean, stddev, min, max)` / `norm.float(mean, stddev, min, max, precision)` for normal distribution
+- `zipf.int(s, v, max)` for hot-key / power-law workloads
+- `pareto.int(alpha, max)` for continuous power-law distribution (lower values dominate)
 - `pareto.float(alpha, min, max, precision)` for a continuous Pareto float in `[min, max]`. Note the arg shape differs from `pareto.int(alpha, imax)` - `pareto.float` follows the standard `(params..., min, max, precision)` convention
-- `exp(rate, min, max)` for exponential distribution
+- `exp.int(rate, min, max)` for exponential distribution
 - `beta(alpha, beta, min, max)` / `beta.float(alpha, beta, min, max, precision)` for Beta distribution (flexible shape: uniform, U-shaped, or bell-shaped). `beta.*` min/max **scales** rather than clamps: Beta's support is [0,1], so samples are mapped `min + x*(max-min)` and `beta.int`/`set`/`ref`/`seq`/`vector`/`timestamp`/`obj_n` span their full range. All other distributions still reject out-of-range draws, because their support is unbounded
 - `gamma(shape, rate, min, max)` / `gamma.float(shape, rate, min, max, precision)` for Gamma distribution (right-skewed, models wait times)
 - `weibull(shape, scale, min, max)` / `weibull.float(shape, scale, min, max, precision)` for Weibull distribution (reliability / time-to-failure)
@@ -366,8 +395,8 @@ Repeats of the same block kind keep the order you write them in.
 - `markov_chain(group, states, matrix)` for stateful Markov chain with transition probabilities (per-worker state)
 - `markov_string(source, order, min_len, max_len)` for a new string learned from existing ones. `source` is a list, a `dataset.field` from an init query, or a gofakeit `category.key` list (e.g. `person.first`, `address.city`). `order` defaults to 2, `min_len` to 3, `max_len` to 12. Never returns a training word. The chain is trained once per run, so keep the arguments constant across rows
 - A markov chain has a finite vocabulary, and raising `order` shrinks it, because more of what it produces is a training word and training words are rejected. Variety in the training data matters more than volume: eight words sharing a first letter yield 1 usable output at order 2, where 19 words across three families yield 45. `edg doctor` counts the vocabulary exactly for inline and gofakeit sources and warns when it falls short of a seed `count`; wrapping too narrow a chain in `uniq()`/`uniq_across()` is a config error, not a warning, because uniq() fails the query once the chain runs out
-- `mvnorm(index, means, stddevs, correlations)` for correlated multivariate normal across columns (per-row caching)
-- `rwalk(drift, volatility)` / `rwalk_f(drift, volatility, precision)` for stateful random walk / Brownian motion (per-worker cumulative)
+- `mvnorm(name, index, means, stddevs, correlations)` for correlated multivariate normal across columns (per-row caching). The name ties the columns of one row to the same draw: `mvnorm('pair', 0, [100, 50], [10, 5], [0.8])`
+- `rwalk(name, start, drift, volatility)` / `rwalk_f(name, start, drift, volatility, precision)` for stateful random walk / Brownian motion (per-worker cumulative): `rwalk('price', 100, 0.001, 0.02)`
 - `timestamp(min, max)` for random timestamps
 - `after(base, min_offset, max_offset)` for a timestamp guaranteed after a base timestamp. Use with `ref_same()` for temporal ordering: `after(ref_same('parent').created_at, '1s', '24h')`
 - `before(base, min_offset, max_offset)` for a timestamp guaranteed before a base timestamp. Use with `ref_same()`: `before(ref_same('child').deleted_at, '1s', '24h')`
@@ -398,6 +427,17 @@ Repeats of the same block kind keep the order you write them in.
 - `sim_progress()` for how far through the run the simulated clock is, 0 to 1. Requires a `sim` block and the run phase
 - Math functions: `abs(x)`, `acos(x)`, `asin(x)`, `atan(x)`, `atan2(y,x)`, `ceil(x)`, `cos(x)`, `floor(x)`, `log(x)`, `log10(x)`, `mod(x,y)`, `pow(x,y)`, `sin(x)`, `sqrt(x)`, `tan(x)`, and `pi` constant. Use with `global_iter()` for temporal patterns like drift, seasonality, spikes, and saturation
 
+### Plugins (functions edg doesn't ship)
+- When no built-in generates what the user needs - a company-specific ID format, a checksum, a bespoke mask - they can write one in Go, Rust or Zig and load it with `--plugin ./my-plugin.wasm` (repeatable). Plugin functions are indistinguishable from built-ins once loaded, so they work in query args, conditionals, `print`, `locals` and user-defined `expr` blocks
+- Exhaust the built-ins first. `edg functions <search-term>` is the fastest way to check, and `regex()`, `template()` and a user-defined `expr` cover most of what looks at first like a plugin job
+- Nothing in the config declares the plugin, so a config using one is only valid for a run that passes it. Say so in a comment at the top of the file:
+  ```edg
+  # Needs: --plugin ./my-plugin.wasm (dice, card_mask)
+  ```
+- A `.wasm` file runs anywhere; anything else is loaded as a Go `.so`, built for one platform. Plugins load once at startup - no hot reload. Verify with `edg functions --plugin ./my-plugin.wasm`, which lists them beside the built-ins
+- Deterministic runs still work if the plugin draws from the SDK's RNG (`edgplugins.Rng` in Go), which edg seeds from `--rng-seed`
+- Working examples in all three languages live in `examples/plugins/`; the SDKs are at [`edg-plugins`](https://github.com/codingconcepts/edg-plugins). The **edg-expression** skill carries the authoring detail
+
 ### Correlated signals
 - Define pre-computed signal buffers for correlated multi-table temporal patterns:
   ```edg
@@ -414,7 +454,7 @@ Repeats of the same block kind keep the order you write them in.
 - Signals can also be defined with explicit length: `length: 1000` instead of from/to/interval
 - Values wrap around when `iter()` exceeds the signal length
 - Wrap correlated outputs in `floor(abs(...))` to avoid negative or fractional values
-- A signal body can also be a literal array, which is what `edg signal draw` emits when the user draws a curve rather than deriving one. An array body needs no `length` and no `[i]` - edg counts the points and indexes them (both are still accepted, so older configs keep working). Suggest `edg signal draw` when the user describes a shape they can't express as maths ("ramps up, plateaus, then two spikes"); it opens a bar editor in the terminal (`↑`/`↓` height, `→` adds a bar, left-drag draws the shape with the mouse, `e` exports to stdout) where the tallest bar is worth `--peak` and the rest scale against it:
+- A signal body can also be a literal array, which is what `edg signal draw` emits when the user draws a curve rather than deriving one. An array body needs no `length` and no `[i]` - edg counts the points and indexes them (both are still accepted, so older configs keep working). Suggest `edg signal draw` when the user describes a shape they can't express as maths ("ramps up, plateaus, then two spikes"); it opens a bar editor in the terminal (`↑`/`↓` height, `→` adds a bar, left-drag draws the shape with the mouse, `e` exports to stdout) where the tallest bar is worth `--peak` and the rest scale against it. `--name` sets the exported signal's name and `--decimals` (default `2`) how many decimal places its values carry - drop it to `0` for a curve meant to read as whole requests per second:
   ```edg
   signal traffic {
     [125.00, 250.00, 437.50, 687.50, 875.00, 1000.00, 937.50, 750.00, 500.00, 312.50, 187.50, 125.00]
@@ -521,6 +561,7 @@ Repeats of the same block kind keep the order you write them in.
       )
   }
   ```
+- `period` and `in` are overridable per invocation with `--sim-period` / `--sim-in` (env `EDG_SIM_PERIOD` / `EDG_SIM_IN`), which makes the values in the file defaults: `EDG_SIM_IN=5m edg run --config workload.edg --url "$URL"` runs the same day of traffic four times faster. The overrides only reach a config that already declares a `sim` block - they never add one - and `from` isn't overridable. Reach for them when the user wants a quick rehearsal of a long config, rather than editing the file and putting it back
 - Both functions are run-phase only. `seed` has no total duration, so use `timestamp_steps` there instead
 - Compression has floors, and hitting one is an error rather than a silently degenerate run: a scaled duration under `1s` fails, and a scaled tick interval under `10ms` fails. Staged runs take their length from the stages and ignore `--duration`, so its `1m` default never trips the floor there
 - Don't hand-tune `mod(global_iter(), N)` to fake a daily cycle when `sim` is available: iteration-keyed patterns drift with database speed, `sim_time()` doesn't
@@ -608,7 +649,7 @@ Repeats of the same block kind keep the order you write them in.
 - Always give the map lookup a `??` fallback, otherwise unmapped values yield `nil`
 - Prefer `mvnorm` when columns should be drawn from a joint distribution rather than derived by arithmetic from one another
 - `cond(predicate, trueVal, falseVal)` for conditional values
-- `nullable(expr, probability)` for nullable columns
+- `nullable(probability, expr)` for nullable columns - probability first: `nullable(0.1, gen('name'))`
 - `bool()` + `arg()` + `cond()` for mutually exclusive columns, and a type column + `arg()` + `cond()` for polymorphic associations (see below)
 
 ### Named args
@@ -670,7 +711,8 @@ Repeats of the same block kind keep the order you write them in.
   ```
 - Print expressions have access to the same context as args: `ref_same`, `ref`, `arg()`, `global()`, `local()`
 - The compound form takes `{key: K, value: E, agg: A, series: value, window: D}` (use `expr` instead of `value` when there's no `key`)
-- `agg` is an expr expression over `count`, `freq`, `min`, `max`, `avg`, `sum` (e.g. `agg: string(int(min)) + '..' + string(int(max))`)
+- `agg` is an expr expression over `count`, `freq`, `min`, `max`, `avg`, `sum`, `p90`, `p95`, `p99` (e.g. `agg: string(int(min)) + '..' + string(int(max))`)
+- Percentiles come from a ring of the last `--metrics-samples` (default 10000) numeric values, not from running totals, so `window` doesn't apply to them - it's measured in seconds, the ring in samples
 - `window` aggregates over a sliding window instead of the whole run (e.g. `window: 30s`). The window is a ring of buckets one `--print-interval` wide (default `1s`), so it rounds to the nearest multiple of that interval, minimum one, maximum 3600
 - A query's `rate` and its `window` are independent: `rate` sets how many samples land in each bucket (line smoothness), `window` sets the time span. Neither is derived from the `stats` block rate, which only applies to queries that don't set their own `rate`
 - `series: value` plots one chart line per distinct value returned, at that value's per-second rate. Only meaningful on a `stats` query with `type: line`. Values stay categorical even when numeric, so the table shows a frequency breakdown
@@ -769,7 +811,7 @@ Repeats of the same block kind keep the order you write them in.
   populate_rides(count: 1000, size: 100)
     `INSERT INTO rides (pickup_lat, distance_km) __values__`
     let city = ref_weighted('data.cities', [556, 278, 139, 27])
-    let dist = lognorm(local('city').dist_mu, local('city').dist_sigma, local('city').dist_min, local('city').dist_max)
+    let dist = lognorm.float(local('city').dist_mu, local('city').dist_sigma, local('city').dist_min, local('city').dist_max, 2)
     (
       pickup_lat: uniform.int(local('city').pickup_lat_min, local('city').pickup_lat_max),
       distance_km: local('dist'),
@@ -949,7 +991,7 @@ Repeats of the same block kind keep the order you write them in.
   }
   ```
 - A call site **inherits** `query`, `type`, `object`, `args`, `count`, `size`, `batch_format`, `prepared`, `locals`, `assert`, `rollback_if`, `print`, `post_print`, `retries`, `request_timeout`, `wait` - and wins wherever it sets one itself
-- `until`, `helper`, `ignore`, `chart_type` and `workers` are **call-site only**: a definition carrying one is an error, since it would apply to every call site at once. A group's queries are call sites themselves, so they carry their own `until`
+- `until`, `until_timeout`, `helper`, `ignore`, `chart_type` and `workers` are **call-site only**: a definition carrying one is an error, since it would apply to every call site at once. A group's queries are call sites themselves, so they carry their own `until` and `until_timeout`
 - A call site switching `type` to a batch form must bring its own `count` and `size` - the inherited ones were written for a query of a different shape. A definition may name another definition; a cycle is an error, and so is a group naming a group
 - A call site naming a **group** runs that group's queries in order where the call site sits. Nothing is inherited - there's no statement to inherit - so an option describing a statement (`type`, `object`, `args`, `count`, `size`, `batch_format`, `prepared`, `assert`, `rollback_if`, `retries`, `request_timeout`, `locals`, `print`, `post_print`, `workers`) is an error there. The call site owns its name plus `until`, `helper`, `ignore` and `wait`:
   ```edg
@@ -971,6 +1013,17 @@ Repeats of the same block kind keep the order you write them in.
   }
   ```
 - `until` means something **smaller** in a group than in a `run` block. On a run item it ends the lane, and the stage ends once every lane carrying one has stopped. In a group there is no lane: the query just stops repeating. `affected()` behaves the same in both
+- `until_timeout` caps that repeat, and is **group-only** - a group is the only place a predicate repeats a query rather than ending a lane. It needs an `until` to bound, and the give-up is reported as an **error on the query's own row**, not a success, so `ERRORS` counts the misses while the percentiles cover only the iterations that found something. Pair it with `wait` to pace the loop. Reach for both when the user describes waiting for something to *appear* - a replica catching up, an async job landing, a row becoming visible - rather than draining something that already exists:
+  ```edg
+  queries {
+    ryw {
+      write(type: query) `INSERT INTO probe (id) VALUES ($1) RETURNING id` (uuid_v4())
+      poll(type: query, until: affected() > 0, until_timeout: 30s, wait: 5ms) `SELECT id FROM probe WHERE id = $1` (ref_same('write').id)
+    }
+  }
+  ```
+- Without `until_timeout` an unsatisfiable predicate keeps the query going: in a lane until the stage's `duration` ends it, at a boundary until the run does, since a boundary runs outside the stage clock. Either way the iterations stop coming and nothing distinguishes a slow success from one that never came
+- `elapsed('name')` reports the milliseconds since a named group query in this iteration finished, for `print`/`post_print`: `post_print: { key: 'lag_ms', value: elapsed('write') }`. Measures from where that query ended, not from where the group started, so a lag figure excludes the write's own commit. Cleared between iterations. A keyed `post_print` also reports percentiles, so the lag has a tail figure: `agg: p99` on the display, `lag.poll.lag_ms.p99` in an `expect` block
 - `helper` is rejected on a group query - it exists to keep a run item out of the implicit mix, and a group query was never in one
 - A stage calls either kind with `before: name` - a group where the change takes several statements, a single where it takes one. It belongs on the **stage**, not on one of its groups: lanes all start together, so there is one boundary between them. A single at a boundary runs once and can't carry `until` (call-site only), so wrap it in braces to drain there
 - `after: name` is the other boundary, run once the stage's lanes have drained, and follows every rule `before` does. Use it for the change a stage *makes* rather than the one it measures - revert an index, reset a setting, clean up what the stage wrote: `indexed(duration: 2m, before: add_index, after: drop_index)`. Mostly it's the next stage's `before` written from the left, so prefer whichever names the stage the change belongs to; it's the only option on the **last stage**, where no later `before` exists, and for a stage that **reverts itself**. It runs however the stage ended (`duration` or `until`) and is skipped when the stage failed. There is no `after` counterpart to `settle` - nothing is measured after the lanes drain
@@ -1121,12 +1174,18 @@ Repeats of the same block kind keep the order you write them in.
 - The side-by-side TUI pauses the same way, so a multi-target `edg all --pause --tui` holds its comparison on screen once every target has finished, pausing once before all of them are torn down
 - `run` takes `--pause` too, but it tears nothing down, so there it only holds the TUI's final frame and needs `--tui`; the status bar reads `[Enter/q] Exit`. Without `--tui` it warns and does nothing. Suggest it for a step-by-step lifecycle (`up`/`seed`, then `run`, then `deseed`/`down` by hand) where the user wants to read the charts before moving on
 
+### Terminal output
+- `--overwrite` (env `EDG_OVERWRITE_STATS`) redraws the progress table in place instead of appending a block per tick. Suggest it for a long run watched live; leave it off when the output is piped to a file or read in CI, where the scrollback *is* the record
+- `--no-color` (env `EDG_NO_COLOR`) drops ANSI colour, for logs and CI
+- `--x-axis clock` (env `EDG_X_AXIS`) labels TUI charts with wall-clock time rather than elapsed-from-`00:00:00`, which is what you want when lining a run up against a Grafana dashboard or an incident timeline. Default is `start`
+- `--metrics-samples` (default `10000`) bounds the ring of latency samples behind p90/p95/p99. Counts and QPS are always exact; only the percentiles see the window
+
 ### Temporal patterns
 - Use `global_iter()` with math functions and globals to make generated data change shape over a workload's lifetime
 - Estimate total iterations: `total_iterations = workers * duration_seconds / avg_latency_seconds`
 - Define `total_iters` (or similar) as a global so expressions can normalize `global_iter()` to a 0–1 progress ratio
 - Common patterns:
-  - **Zipf skew drift**: `zipf(initial_skew + (final_skew - initial_skew) * global_iter() / total_iters, 1, max)`
+  - **Zipf skew drift**: `zipf.int(initial_skew + (final_skew - initial_skew) * global_iter() / total_iters, 1, max)`
   - **Logarithmic growth**: `floor(base * (1.0 + log(1.0 + global_iter() / 1000.0)) * 100.0) / 100.0`
   - **Sine wave seasonality**: `floor(abs(base + 0.5 * sqrt(global_iter()) + amplitude * sin(2.0 * pi * global_iter() / period)))`
   - **Periodic spikes**: `pow(cos(pi * mod(global_iter(), interval) / interval), 2.0) * scale`
@@ -1146,12 +1205,13 @@ Repeats of the same block kind keep the order you write them in.
   ```
 
 ### Downtime
-- Every run measures how long its database was uncontactable and reports it without any configuration: a `DOWNTIME` column plus a `TOTAL` row in the progress and summary tables, a `Downtime:` line in the summary, a Downtime page in the TUI (last page of the Stats view), and the `edg_target_up` / `edg_target_downtime_seconds_total` / `edg_target_outages_total` Prometheus metrics
+- Every run measures how long its database was uncontactable and reports it without any configuration: a `DOWNTIME` column plus a `TOTAL` row in the progress and summary tables, a `Downtime:` line in the summary, a Downtime page in the TUI (last page of the Stats view), and the `edg_target_up` / `edg_target_downtime_seconds` / `edg_target_outages` / `edg_target_stalled` Prometheus metrics
 - Only unreachability counts. A constraint violation, serialization failure or syntax error means the database answered, so none register; connection failures, `driver.ErrBadConn`, and server-shutdown codes (PostgreSQL `08*`/`57P0x`, MySQL `1053`/`2006`/`2013`, Cassandra `Unavailable`, Redis `LOADING`/`CLUSTERDOWN`) do. A cancelled query never counts - that's the run shutting down
 - Two observers feed one figure: the workload's own attempts, and a prober pinging once a second on a fixed clock. The prober is what makes it trustworthy, because a real outage is exactly when workers block on hung connections and stop producing results
 - A query's `DOWNTIME` cell comes from that query's own attempts; the `TOTAL` row is the target-level union. They differ on purpose - one query's cell being higher than the rest means that query is struggling, not that the database went away. Never sum the cells: two queries failing through one outage each record it
 - A trailing `*` means the outage is still open (`9s*` = down for 9s and counting)
-- Flags: `--downtime-probe` (default `1s`, `0` disables the prober), `--downtime-min` (default `1s`, discards blips shorter than itself so a transient error doesn't become an outage), `--downtime-timeouts` (default `true`, counts a request timeout as downtime)
+- Flags: `--downtime-probe` (default `1s`, `0` disables the prober), `--downtime-min` (default `1s`, discards blips shorter than itself so a transient error doesn't become an outage), `--downtime-timeouts` (default `true`, counts a request timeout as downtime), `--downtime-stall` (default `10s`, `0` off)
+- `--downtime-stall` catches the outage that raises no errors at all: nothing is failing, nothing is coming back either - a wedged socket, or a primary that acknowledges no commits. It's a **floor**, not the threshold: the real threshold is the larger of it and four times the worst gap between results seen while the stream was healthy, so a slow workload isn't called down for most of every interval. Turn it off for a config with deliberate quiet periods, like a single worker on a long `delay`, and raise it rather than lower it when in doubt. `edg_target_stalled` is its metric, worth a separate alert from `edg_target_up` because no reachability check can see this one
 - Suggest `--downtime-timeouts=false` when the config uses a tight `request_timeout` and the queries are genuinely slow, since otherwise slowness reports as downtime. Suggest a shorter `--downtime-probe` when the user is chaos-testing failover and wants sub-second recovery figures
 - Downtime is per-target: every target in a multi-target run gets its own tracker, prober and metric label
 
@@ -1164,10 +1224,28 @@ Repeats of the same block kind keep the order you write them in.
 - Ignored queries are excluded, as everywhere else, and transactions are excluded from `totals` so their queries aren't counted twice
 - A multi-target run writes one file either way, every target keyed by the `target` column / its own block
 
+### Prometheus metrics
+- `--metrics-addr :9090` (env `EDG_METRICS_ADDR`) starts an HTTP server serving `/metrics` for the life of the run. Works on anything that drives a workload: `run`, `all`, `perf breakpoint`, `workload <name> run`. Nothing is exported without it, so suggest it whenever the user mentions Grafana, dashboards, or watching a long run from somewhere other than the terminal
+- Check it with `curl -s localhost:9090/metrics | grep edg_`
+- Published: `edg_query_duration_seconds` (histogram, so `_bucket` / `_count` / `_sum`), `edg_query_errors_total`, `edg_query_retries_total`, `edg_transaction_commits_total`, `edg_transaction_rollbacks_total`, `edg_workers` (gauge), plus the four downtime metrics
+- Every metric carries `query`, `target` and `region` labels (`edg_workers` has no `query`; `region` is currently always empty outside a cluster run, where each agent sets it with `--region`). A single-database run reports `target="default"`, so one endpoint serves both sides of a comparison and a panel splits them with `by (target)`
+- Useful PromQL: QPS is `rate(edg_query_duration_seconds_count[1m])`, p99 is `histogram_quantile(0.99, rate(edg_query_duration_seconds_bucket[1m]))`, average latency is `rate(..._sum[1m]) / rate(..._count[1m])`. Downtime is a gauge whose total can move by more than a scrape interval, so read it with `max_over_time`, never `rate`
+- It's a live view, not a record: nothing survives the process. Pair it with `--results` when the numbers need to outlast the run
+- `ignore: true` queries are absent here too
+
+### Connection pool and lifetime
+- `--pool-size` caps open connections, `--max-conn-lifetime` (default `30m`, `0` = never) caps how long one lives before it's closed and replaced, and `--max-conn-lifetime-jitter` (default `5m`) adds up to that much at random per connection so a pool opened together doesn't recycle together
+- Recycling is what exercises reconnect paths and lets a load balancer rebalance, so lower it (a minute or two) when the user is testing failover, a pooler, or a rolling restart - and set it to `0` when a reconnect storm would muddy what they're measuring
+
 ### Worker count
 - The TUI status bar and the non-TUI progress line both report the workers running *at that instant* (`12s / 5m0s  workers: 16`), not the count a stage declared. They differ during a `ramp_duration` (workers arrive one at a time), between stages, and when a worker stops early on `fail`
 - The end-of-run summary reports the peak instead, because every worker has finished by then. Same figure as the `edg_workers` Prometheus gauge and the results file's `workers`
 - Each target in a multi-target run reports its own count, on its section heading (`A - alpha  workers: 5`) rather than the shared status bar, since targets parse their own configs and can run different worker counts simultaneously. Same in the side-by-side TUI and the summary
+
+### Think time
+- `wait: 200ms` on a query or transaction pauses the worker after it, which is how a config models a user reading the page rather than hammering the database. A capture-generated config sets it from the real inter-arrival times
+- `--no-wait` (env `EDG_NO_WAIT`) ignores every `wait` in the config for one run. Use it to turn a realistic workload into a saturation test without touching the file - and remember the latencies then describe a database under a load nobody asked it for
+- `wait` is simulated time under a `sim` block, so compression shortens it with everything else
 
 ### Request Timeout
 - Setting `request_timeout` on a query applies a per-execution timeout
@@ -1231,6 +1309,7 @@ Repeats of the same block kind keep the order you write them in.
 - Single-line sections are fine: `deseed { truncate_users \`TRUNCATE TABLE users CASCADE\` }`
 - Use `#` for comments
 - Name every query descriptively
+- `edg fmt file.edg` rewrites a config in canonical form (reads stdin with no arguments), so hand-written spacing doesn't need fussing over. Mention the `edg-lang` VS Code extension to anyone editing configs by hand: it speaks to `edg lsp` for completion, hover docs, go-to-definition and live diagnostics
 
 ## Example
 
@@ -1721,6 +1800,36 @@ down {
 }
 ```
 
+## Built-in workloads
+
+Sixteen benchmarks ship inside the binary, so a user asking for a standard one needs a command, not a config. Don't hand-write TPC-C.
+
+```sh
+edg workload tpcc all --driver pgx --url "$URL" -w 50 -d 10m
+```
+
+| Workload | What it is |
+|---|---|
+| `bank` | Account transfers - contention and correctness |
+| `ch-benchmark` | CH-benCHmark: TPC-C transactions alongside TPC-H analytics |
+| `consistency` | Concurrency anomaly stress test (dirty reads, phantoms, write skew, lost updates) |
+| `kv` | Key-value reads and writes |
+| `movr` | Vehicle sharing - rides, vehicles, users |
+| `seats` | Airline reservations, booking contention |
+| `sysbench-insert` / `sysbench-point-select` / `sysbench-read-write` / `sysbench-update-index` | The four sysbench OLTP micro-benchmarks |
+| `tatp` | Telecom TAP: 80% reads, 20% writes |
+| `tpcc` | Full TPC-C, all five transaction profiles |
+| `tpch` | TPC-H decision support |
+| `ttlbench` | Insert throughput under row-level TTL pressure |
+| `ttllogger` | Log ingestion with TTL expiry |
+| `ycsb` | YCSB, configurable profiles |
+
+- Each takes the whole lifecycle - `up`, `seed`, `run`, `deseed`, `reseed`, `down`, `all` - and picks the config matching `--driver` by itself. `--config` isn't needed and is ignored
+- Not every workload models every driver. A missing pair fails up front with `workload "tpcc" has no config for driver "redis"` rather than half-creating a schema. Redis only has `kv` and `ycsb`
+- Every normal flag works: `-w`, `-d`, `--rng-seed`, `--tui`, `--metrics-addr`, `--results`, the `--max-*` safety caps. `consistency` also takes `--no-atomic-tx`, which is the point of it - run it both ways and compare what anomalies appear
+- To customise one, copy the matching `.edg` out of the edg repo (`cmd/edg/workload/<name>/<driver>.edg`) and edit it as a normal config. There's no flag that dumps it
+- SQLite allows one writer at a time, so a write-heavy workload on more than one worker needs WAL and a busy timeout in the URL: `file:tpcc.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate`
+
 ## Generating from an existing database
 
 If the user already has a database with tables, suggest `edg init` to generate a starting config:
@@ -1862,6 +1971,28 @@ edg stage --config <path> --format <format> --output-dir <dir>
 - Column names come from: named args > INSERT column list > fallback `col_1`, `col_2`, etc.
 - DDL/DML without args (CREATE, DROP, DELETE, TRUNCATE) is included in SQL output but skipped in JSON/CSV/Parquet
 
+## Finding the Breakpoint (How Much Load It Takes)
+
+When the user asks how many workers, connections or clients their database can take before it falls over - rather than how it performs at a load they've chosen - that's `edg perf breakpoint`, not a config change. It starts at one worker and adds another every `--ramp-interval` until something gives.
+
+```sh
+edg perf breakpoint \
+  --driver pgx --config workload.edg --url "$URL" \
+  --ramp-interval 10s \
+  --threshold 30 \
+  --stop-p99 100ms \
+  --duration 10m
+```
+
+- It reuses an ordinary config, but runs the `run` section **only** - `up`, `seed`, `deseed` and `down` are skipped. Schema and data have to be there already, so `edg all` (or `up` + `seed`) comes first
+- After the first interval it captures a baseline at one worker: p99, per-worker QPS, error count. Each interval after that, anything that has moved more than `--threshold` percent (default `50`) logs a warning like `WARN p99 degraded baseline=2ms current=4ms change=100.0%`. Warnings repeat while the degradation lasts and never stop the test
+- Only the `--stop-*` flags stop it, and they're absolute, not relative to the baseline: `--stop-p99` (duration), `--stop-qps` (total QPS floor), `--stop-errors` (count). The final line is the answer the user wanted: `INFO breakpoint reached reason="p99 12ms exceeds --stop-p99 10ms" workers=47`
+- **Always give it an exit.** With no `--stop-*` and no `--duration` it ramps forever. Set `--duration` as the safety net even when a stop condition is set
+- Set `--pool-size` to the connection limit production actually has, or you'll find the breakpoint of an unconstrained pool rather than theirs
+- Prefer a longer `--ramp-interval` (the `30s` default, or more) - each worker count needs time to settle before the comparison means anything. Short intervals just make the metrics noisy
+- Pairs well with `--tui` to watch it happen and `--metrics-addr` for per-query histograms alongside the ramp
+- Not the same question as `expect`: expectations assert a run met a bar you set, breakpoint discovers where the bar is
+
 ## Sync Configs (Cross-Database Consistency)
 
 When the user wants to test dual-write consistency, CDC pipelines, or cross-database replication, generate **paired configs** - one per database driver - for use with `edg sync run`.
@@ -1941,6 +2072,8 @@ edg sync verify \
 ```
 
 Add `--verbose` to `sync verify` to print individual row-level mismatches. Without it, only the per-table summary is shown.
+
+`sync verify` also takes `--wait` (default `0`), a delay before it starts reading, which is the answer to a CDC pipeline that hasn't caught up yet - `--wait 5s` beats re-running the command until it passes. `--batch-size` (default `10000`) sets how many rows each side pages at a time; drop it for a wide table or a database that chokes on big scans.
 
 `sync verify` supports all drivers except Redis, which has no ordered scan to page through. For Cassandra, use `127.0.0.1` instead of `localhost` in the URL to avoid IPv6 connection warnings.
 
@@ -2111,3 +2244,24 @@ edg cluster submit \
   --regions us-east,eu-west \
   --stream
 ```
+
+- The coordinator listens on `--port` (default `3001`); every client command reaches it with `--coordinator-url` (default `http://localhost:3001`). Start it with `--token` and the coordinator requires that token in an `Edg-Cluster-Token` header, which every agent and client then passes with its own `--token`
+- `--sections up,seed,run` narrows what a submitted job runs, and must include `run`. Without it the job runs every section the config defines
+- `edg cluster status [job-id]`, `stream <job-id>`, `cancel <job-id>`, `agents` and `reset` are the rest of the client; `reset` clears coordination state when a run has left it wedged
+
+## Running Configs on a Job Server
+
+For a long run on a machine the user isn't sitting at, `edg jobs` is the single-host version of a cluster: an HTTP server that accepts configs and runs them.
+
+```sh
+edg jobs serve --token "$EDG_JOBS_TOKEN"                 # port 3000
+edg jobs submit --config workload.edg --url "$URL" -d 1h -w 20 --token "$EDG_JOBS_TOKEN"
+edg jobs stream --all                                     # live progress, every running job
+edg jobs status                                           # one job, or all of them
+edg jobs cancel <id>
+edg jobs health
+```
+
+- Clients point elsewhere with `-s/--server` (default `http://localhost:3000`). A server started with `--token` wants it back in the `Edg-Jobs-Token` header, which `--token` on each client sets
+- The server's own environment was fixed when it started, so a config reading `env()` needs `--env KEY=VALUE` or `--env-file` **on the submit**, not on the server. Without them, every `coalesce(env_nil('...'), default)` quietly takes its default
+- `--sections` works here too, for submitting a config but running only part of its lifecycle

@@ -57,14 +57,14 @@ Expect: `Nulls: ~1000 (10.0%)` with 10000 iterations.
 
 ### Compare Distributions
 ```sh
-edg fuzz "zipf(1000, 2.0, 1.0)"    # heavy left skew
-edg fuzz "norm(0, 100, 50, 10)"     # bell curve
-edg fuzz "uniform.int(0, 100)"          # flat
+edg fuzz "zipf.int(2.0, 1.0, 1000)"      # heavy left skew
+edg fuzz "norm.int(50, 10, 0, 100)"      # bell curve
+edg fuzz "uniform.int(0, 100)"           # flat
 ```
 
 ### Test with Config Context
 ```sh
-edg fuzz "norm(0, warehouses * 10, warehouses * 5, warehouses)" --config workload.edg
+edg fuzz "norm.int(warehouses * 5, warehouses, 0, warehouses * 10)" --config workload.edg
 ```
 
 ## Workflow

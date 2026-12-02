@@ -14,6 +14,7 @@ You help users compose, debug, and understand edg expressions. edg uses [expr-la
 - Compose expressions for a described use case
 - Debug expression syntax errors
 - Suggest the REPL for interactive testing: `edg repl`
+- Say when a built-in won't cut it and a [plugin](#plugins-custom-functions) is the answer
 
 ## Where expressions live
 
@@ -75,17 +76,17 @@ Named args are required when another expression in the same query reads the valu
 |---|---|
 | `uniform.int(min, max)` | Flat/even distribution |
 | `uniform.float(min, max, precision)` | Uniform float with decimal places |
-| `norm(mean, stddev, min, max)` | Bell curve |
+| `norm.int(mean, stddev, min, max)` | Bell curve |
 | `norm.float(mean, stddev, min, max, precision)` | Bell curve float |
-| `exp(rate, min, max)` | Exponential decay |
-| `lognorm(mu, sigma, min, max)` | Right-skewed long tail |
-| `pareto(alpha, max)` | Continuous power-law, lower values dominate |
+| `exp.int(rate, min, max)` | Exponential decay |
+| `lognorm.int(mu, sigma, min, max)` | Right-skewed long tail |
+| `pareto.int(alpha, max)` | Continuous power-law, lower values dominate |
 | `pareto.float(alpha, min, max, precision)` | Continuous Pareto float in [min, max] |
-| `zipf(s, v, max)` | Power-law hot keys |
+| `zipf.int(s, v, max)` | Power-law hot keys |
 | `nurand(A, x, y)` | TPC-C non-uniform random |
-| `rwalk(drift, volatility)` | Stateful random walk per worker (cumulative steps) |
-| `rwalk_f(drift, volatility, precision)` | Random walk with decimal precision |
-| `mvnorm(index, means, stddevs, correlations)` | Correlated multivariate normal (cached per row) |
+| `rwalk(name, start, drift, volatility)` | Stateful random walk per worker (cumulative steps), e.g. `rwalk('price', 100, 0.001, 0.02)` |
+| `rwalk_f(name, start, drift, volatility, precision)` | Random walk with decimal precision |
+| `mvnorm(name, index, means, stddevs, correlations)` | Correlated multivariate normal (cached per row), e.g. `mvnorm('pair', 0, [100, 50], [10, 5], [0.8])` |
 
 All distributions also support `.obj_n` to generate N object instances with distribution-controlled count (e.g. `uniform.obj_n(...)`, `zipf.obj_n(...)`).
 
@@ -224,8 +225,9 @@ Every aggregate (`sum`, `avg`, `min`, `max`, `median`, `stddev`, `variance`, `pe
 | `result()` | First row of current query's SELECT result (post_print only) |
 | `results()` | All rows of current query's SELECT result as []map (post_print only) |
 | `affected()` | Rows the current query touched: affected for `exec`, returned for `query`, summed across its arg sets and batches. Post-execution only (`until`, `post_print`). `-1` where the driver reports no count (Cassandra, Redis, a transaction's queued statements). Drives drain loops: `until: affected() < 1000` |
+| `elapsed(name)` | Milliseconds since the named group query in this iteration finished, as a float. Measures from where that query ended rather than from where the group started, so a read-your-write lag figure excludes the write's own commit. Errors if nothing of that name finished this iteration; cleared between iterations. For `print`/`post_print`: `post_print: { key: 'lag_ms', value: elapsed('write') }` |
 | `cond(pred, trueVal, falseVal)` | Ternary conditional (inline, for args) |
-| `nullable(expr, probability)` | NULL with given probability |
+| `nullable(probability, expr)` | NULL with given probability: `nullable(0.1, gen('name'))` |
 | `coalesce(v1, v2, ...)` | First non-nil value |
 | `const(value)` | Literal constant |
 | `fail(message)` | Stop current worker gracefully with error |
@@ -366,6 +368,44 @@ Supported locales: `en_US`, `ja_JP`, `de_DE`, `fr_FR`, `es_ES`, `pt_BR`, `zh_CN`
 | `geo_distance(lat1, lon1, lat2, lon2)` | Great-circle distance in km (haversine, earth radius 6371 km) |
 | `geo_bearing(lat1, lon1, lat2, lon2)` | Initial compass bearing in degrees, [0, 360). 0=north, 90=east, 180=south, 270=west |
 
+### Plugins (custom functions)
+
+A plugin adds functions of your own to the expression language. They're indistinguishable from built-ins once loaded: seed args, run args, conditionals, print expressions, user-defined `expr` blocks, the repl - anywhere an expression goes.
+
+```sh
+edg run --config workload.edg --url "$URL" --plugin ./my-plugin.wasm
+```
+
+- `--plugin` is repeatable, and works on every command that evaluates expressions (`run`, `all`, `stage`, `repl`, `functions`, the lifecycle commands). A `.wasm` file is a WebAssembly plugin; any other path is loaded as a Go `.so` plugin, which is tied to the platform it was built on. Prefer `.wasm` - one build runs on macOS, Linux and Windows
+- Nothing in the config mentions the plugin. A config using `dice(20)` is only valid for a run that passes the plugin defining it, so say so in a comment at the top of the file
+- `edg functions --plugin ./my-plugin.wasm` lists plugin functions alongside built-ins, with the descriptions and examples the plugin registered. That's the quickest check that a plugin loaded and exports what you expect
+- `edg repl --plugin ./my-plugin.wasm` gives the functions autocompletion, so try them there before putting them in a config
+- No hot reload: plugins load once at startup, so a changed plugin means a rebuild and a restart
+- Plugin functions take the same type coercion as built-ins, so write concrete Go/Rust/Zig types. Return `(value, error)` where the function can fail - edg reports the error with the query and arg that caused it
+
+Writing one ([`edg-plugins`](https://github.com/codingconcepts/edg-plugins) ships SDKs for all three languages, working examples in `examples/plugins/`):
+
+```go
+// Go: register in init(), empty main(). Use edgplugins.Rng, never math/rand,
+// so --rng-seed still reproduces a run.
+edgplugins.SetPluginName("go_example")
+edgplugins.Register(edgplugins.WasmFunction{
+  Name: "dice", Fn: func(sides int) int { return edgplugins.Rng.IntN(sides) + 1 },
+  Description: "Roll an N-sided die.", Example: "dice(6)",
+})
+```
+
+```sh
+# Go
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o my-plugin.wasm ./plugin/
+
+# Rust (edg-plugin crate, edg_plugin! macro, crate-type = ["cdylib"])
+cargo build --target wasm32-wasip1 --release
+
+# Zig (edg module, edg.plugin(), exe.entry = .disabled + exe.rdynamic = true)
+zig build
+```
+
 ## Common Patterns
 
 ### Mutually exclusive columns
@@ -442,7 +482,7 @@ set(['electronics', 'clothing', 'books', 'food'], [40, 30, 20, 10])
 
 ### Hot-key access (Zipfian)
 ```edg
-zipf(2.0, 1.0, 999)  # value 0 is most frequent
+zipf.int(2.0, 1.0, 999)  # value 0 is most frequent
 ```
 
 ### Hotspot rows (distribution-based ref)
@@ -555,7 +595,7 @@ Combine `global_iter()` with math functions to make generated data change shape 
 
 ```edg
 # Zipf skew drift: popularity concentrates over time
-zipf(initial_skew + (final_skew - initial_skew) * global_iter() / total_iters, 1, products - 1)
+zipf.int(initial_skew + (final_skew - initial_skew) * global_iter() / total_iters, 1, products - 1)
 
 # Logarithmic growth: steep rise then plateau (inflation, adoption)
 floor(base_price * (1.0 + log(1.0 + global_iter() / 1000.0)) * 100.0) / 100.0
@@ -583,7 +623,7 @@ sim(period: '24h', in: '20m', from: '2024-01-01T00:00:00Z')
 sim_time()
 
 # Progress-driven drift, the direct replacement for global_iter() / total_iters
-zipf(initial_skew + (final_skew - initial_skew) * sim_progress(), 1, products - 1)
+zipf.int(initial_skew + (final_skew - initial_skew) * sim_progress(), 1, products - 1)
 
 # Ramp a value linearly over the simulated run
 base_price * (1.0 + 0.4 * sim_progress())
@@ -593,7 +633,8 @@ Both are run-phase only and error without a `sim` block. `sim_time()` is RFC3339
 
 ## Debugging Tips
 
-- Use `edg repl` to test any expression interactively without a database
+- Use `edg repl` to test any expression interactively without a database (add `--plugin` to reach plugin functions too)
+- `edg functions [search-term]` lists every expression function with a description and example, plugins included
 - Expressions are compiled at startup; syntax errors will be caught immediately
 - `arg(index)` is zero-based and only works within the same query's args; `arg('name')` requires named args (`name: expr`)
 - Named and positional arg forms are mutually exclusive per query
