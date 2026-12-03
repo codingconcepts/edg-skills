@@ -364,7 +364,8 @@ Repeats of the same block kind keep the order you write them in.
 - Use `type: query` for SELECT (returns rows, can populate named datasets)
 - Use `type: exec_batch` for bulk INSERTs with `count` and `size` fields
 - Use `type: query_batch` for bulk SELECTs with batch parameters
-- Omitting `type` defaults to `exec`
+- Omitting `type` infers it from the leading verb: `SELECT` gives `query`, as does an `INSERT`/`UPDATE`/`DELETE` carrying `RETURNING` (or MSSQL's `OUTPUT`); `INSERT`/`UPDATE`/`DELETE`/`UPSERT`/`CREATE`/`DROP`/`ALTER`/`TRUNCATE` give `exec`. DDL therefore needs no `type:` and reads better without one
+- **A verb edg doesn't recognise falls back to `query`, not `exec`.** That's every statement whose first word isn't one of the above: a CTE-prefixed write (`WITH ... DELETE`), a `MERGE` upsert, an Oracle `BEGIN ... END` block, an MSSQL `IF OBJECT_ID(...) CREATE TABLE`, a Redis command. Writes still land - the read path executes them fine on every driver - so the omission is usually invisible. It stops being invisible in a drain loop, where `affected()` then counts rows *returned* rather than rows changed: a write with no returning clause scores zero, `until: affected() < N` holds on the first pass, and the lane retires having drained one batch. Always write `type: exec` on a statement whose leading verb isn't in the list above. `edg doctor` catches the drain-loop case
 
 ### Placeholders
 - Always use `$1`, `$2`, etc. for query parameters (edg inlines values for non-pgx drivers automatically)
@@ -374,6 +375,7 @@ Repeats of the same block kind keep the order you write them in.
 - `ulid()` for a sortable 26-char Crockford base32 ID (alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, no I/L/O/U). 48-bit millisecond timestamp + 80 random bits, so IDs sort in creation order. The random suffix is reproducible under `--seed`
 - `gen('pattern')` for fake data using gofakeit patterns (e.g., `gen('email')`, `gen('firstname')`, `gen('number:1,100')`)
 - `regex('pattern')` for random strings matching a regex. RE2 syntax, so no lookarounds or backreferences. `*`, `+` and `{n,}` generate at most 10 repetitions; an explicit `{n,m}` is honoured as written, so prefer `[a-z]{5,12}` over `[a-z]+` when the length matters. Anchors (`^`, `$`, `\b`) are ignored. An unparseable pattern fails validation rather than generating
+- `stencil('pattern')` for fixed-shape strings: `?` is a lowercase letter, `^` an uppercase letter, `*` a letter of either case, `%` a digit, `~` any of those, and everything else is a literal. `stencil('^^%% ^^^')` -> `AB12 CDE`. Prefer it over `regex()` for postcodes, SKUs, plates and reference numbers - nothing needs escaping, so `stencil('???????@example.com')` beats ``regex(`[a-z]{7}@example\.com`)`` and can't silently lose the `.`. `~` suits opaque IDs and API keys (`stencil('sk_live_~~~~~~~~~~~~~~~~')`), where only the length matters. No classes, repeats or alternation, and the five tokens can't be literals; reach for `regex()` when you need any of that
 - `uniform.int(min, max)` / `uniform.float(min, max, precision)` for uniform random numbers
 - `norm.int(mean, stddev, min, max)` / `norm.float(mean, stddev, min, max, precision)` for normal distribution
 - `zipf.int(s, v, max)` for hot-key / power-law workloads
@@ -609,8 +611,20 @@ Repeats of the same block kind keep the order you write them in.
 - `distribute_weighted(total, weights, noise, precision)` splits a total by proportional weights with controlled noise (0=exact, 1=fully random). Returns a list; index it (`[0]`) for individual parts rather than splitting the rendered string in SQL
 - These are useful for invoice/line-item patterns, budget breakdowns, and tax allocations
 
+### Addresses
+- `gen_address(country[, field])` for city/region/zip/country that agree with each other. Use it whenever a table has more than one address column - `gen('city')` + `gen('state')` + `gen('country')` draw independently and produce "Tokyo, Texas 90210, Brazil"
+- `gen_address('US', 'city')` reads one address per row, so every field call in a row agrees. `gen_address('US')` returns the whole address as a value and draws fresh on every call - bind it to a private object field or a `let`, then read `.city`, `.zip` and the rest off it
+- Fields: `city`, `state` (aka `region`/`province`), `country`, `country_code`, `zip` (aka `postcode`), `street`, `number`, `address`, `lat`, `lon`, `timezone`
+- `address` renders in local convention: `42 Fletcher Street, Austin, Texas 78734` (US) vs `Zimmermannstraße 42, 80331 München` (DE)
+- Two addresses in one row means two draws: `_bill = gen_address('US')` and `_ship = gen_address('US')` as private object fields, then `bill_city = _bill.city`, `ship_city = _ship.city`
+- In a sub-object repeated with `obj_n`, bind the address to a private field. `gen_address('US', 'city')` would hand every instance the same city, since instances share their parent's row
+- One object can cover several countries: `_addr = gen_address(local('country'))`, then give each query its own `let country = 'JP'`. Locals evaluate before private fields, so the private sees them. Beats a near-identical object per country, at the cost of the object needing that local to exist
+- Countries (51, ISO codes, locale-style names like `en_US` also work): `AR BR CA CL CO DO EC GT MX PE US UY` / `AT BE CH CZ DE DK ES FI FR GB HR HU IE IT NL NO PL PT RO RU SE SK UA` / `CN ID IN JP KR MY PH PK SG TH TR` / `KE MA ZA` / `AU NZ`
+- `lat`/`lon` are the city's real coordinates, so they compose with `geo_distance()` and `geo_bearing()`
+- Postal codes keep a real city prefix and generate the tail, so they're never a real delivery point. The format caps cardinality (a US ZIP has 100,000 possible values) - for a genuinely unique column use `uniq()` or a sequence, not a postcode
+
 ### PII & masking
-- `gen_locale('ja_JP', 'first_name')` for locale-aware names, cities, streets, phones, zips, addresses
+- `gen_locale('ja_JP', 'first_name')` for locale-aware names, cities, streets, phones, zips, addresses. Fields are drawn independently - use `gen_address` when they need to agree
 - `gen_locale('de_DE', 'name')` for full name in locale order (eastern = last+first, western = first last)
 - Supported locales: `en_US`, `ja_JP`, `de_DE`, `fr_FR`, `es_ES`, `pt_BR`, `zh_CN`, `ko_KR` (aliases: `ja`, `de`, etc.)
 - `mask(key, value)` for deterministic HMAC-keyed hex pseudonymization (16 chars default). The `key` argument is required - source it from `env('MASK_KEY')` so the mapping is stable across runs
@@ -684,6 +698,16 @@ Repeats of the same block kind keep the order you write them in.
     `INSERT INTO "order" (email, product, quantity, ordered_at) VALUES ($1, $2, $3, $4)`
   ```
 - Bare field names work inside objects: `total = quantity * price` instead of `field('quantity') * field('price')`
+- **Private fields** start with `_`. They're evaluated and readable by their siblings but never become a column - excluded from `__columns__`, `__values__` and the positional args an `object:` expands to. Use one when a single draw feeds several columns:
+  ```edg
+  object address {
+    _a = gen_address('US')
+    city = _a.city
+    state = _a.state
+    zip = _a.zip
+  }
+  ```
+- Reach for one whenever two columns have to agree: chained timestamps (`_placed = timestamp(...)`, `_shipped = after(_placed, '1h', '72h')`, then `shipped_at = _shipped`, `delivered_at = after(_shipped, ...)`), money that reconciles (`_subtotal`/`_tax` then `total = round(_subtotal + _tax, 2)`), or one weighted pick several columns follow (`_tier = set([...], [...])` then `seat_limit`/`monthly_price` off `_tier`)
 - **`field('name')`** cherry-picks fields when `object:` is set (mixable with other expressions):
   ```edg
   insert_order(object: order)
@@ -1519,7 +1543,7 @@ Apply these patterns based on the target driver.
 - **No `TRUNCATE`**: Use `DELETE FROM table WHERE TRUE` for deseed
 - **No `UNNEST(...) AS v(col1, col2)`**: Column aliasing on UNNEST is unsupported. Use `__values__` instead
 - **Drop indexes before tables**: Spanner requires `DROP INDEX IF EXISTS idx` before `DROP TABLE IF EXISTS t` in the `down` section
-- **Strict typing with bind params**: `gen('number:...')` returns float64, which Spanner rejects for INT64 columns when using native bind params (`@pN`). Wrap in `int()`: `int(gen('number:1,100'))`
+- **Strict typing with bind params**: Spanner rejects a float bound to an INT64 column over native bind params (`@pN`), so wrap a genuinely float-valued generator in `int()`: `int(uniform.float(1, 100, 2))`. `gen('number:1,100')` needs no wrapping - `gen()` parses its output to `int64` before anything else, so it already arrives as an integer
 - **String bind params**: If a ref value needs STRING type for Spanner bind params, use `template('%v', value)` or inlined `'$1'` placeholders instead of `@pN`
 - **Batch expansion**: Use `__values__` (recommended) or `UNNEST(SPLIT('$1', CODE_POINTS_TO_STRING([31]))) AS val`
 - **Random ordering**: `TABLESAMPLE RESERVOIR (N ROWS)` or `ORDER BY FARM_FINGERPRINT(GENERATE_UUID())`
@@ -1928,7 +1952,7 @@ Don't generate configs with these errors:
 | Batch types inside `transaction` | Not supported - batch types can't be used in transactions | Use regular queries inside transactions |
 | `prepared: true` inside `transaction` | Not supported | Remove `prepared: true` from transaction queries |
 | `prepared: true` on a query taking a float arg | Prepared binds the float; inlining rounds it. `uniform.float(0.0, 1000.0, 2)` returning `855.73` stores `856` inlined but `855` prepared | Wrap in `int()` if you want the prepared path, or drop `prepared: true` |
-| `gen('number:1,100')` for Spanner INT64 columns | Returns float64, Spanner rejects for INT64 bind params | Wrap in `int()`: `int(gen('number:1,100'))` |
+| A write whose leading verb edg can't classify, left untyped in a drain loop | Falls back to `query`, so `affected()` counts rows returned - zero for a write - and `until` holds on the first pass | Set `type: exec` on `WITH ...`/`MERGE`/`BEGIN`/`IF ...` statements |
 | Mixing named and positional args in one query | Mutually exclusive - use map-style OR list-style, not both | Pick one form per query |
 | `seq_global("name")` without a `seq` declaration | Sequence doesn't exist at runtime | Add a top-level `seq name(start: 1, step: 1)` declaration |
 | `count`/`size` on non-batch query types | Only valid for batch operations | Add batch count/size as query options |
