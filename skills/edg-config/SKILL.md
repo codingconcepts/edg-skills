@@ -229,7 +229,6 @@ A complete edg DSL config (`.edg`) with all applicable sections:
 - `weights` for weighted query selection (optional, only if multiple run queries). Once the block exists it's the whole selection list: a run item missing from it, or given a weight of zero, never executes. List every run query you want to run, or omit the block entirely and they each run in turn
 - `workers` for background queries that run on a fixed schedule alongside the main workload (optional)
 - `stats` for periodic observability queries that run at a fixed rate, independent of run weights (optional)
-- `junction` inside `seed` or `run` blocks for many-to-many junction tables with cardinality control (optional)
 - `expect` for CI/CD assertions on benchmark results (optional)
 - `deseed` for data cleanup (TRUNCATE statements)
 - `down` for schema teardown (DROP TABLE statements)
