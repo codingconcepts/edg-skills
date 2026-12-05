@@ -39,7 +39,7 @@ The output includes:
 - **Errors**: Count of errors during evaluation
 - **Unique**: Number of distinct values produced
 - **Min/Max/Mean/Median/Stddev**: Numeric statistics (only for numeric output)
-- **Distribution**: ASCII histogram showing value distribution across 10 buckets
+- **Distribution**: for numeric output, an ASCII histogram across 10 buckets; for everything else (strings, bools), a per-value frequency breakdown, ranked most common first. Skipped when there are more than 25 distinct values.
 
 ## Common Patterns
 
@@ -48,6 +48,12 @@ The output includes:
 edg fuzz "uniform.int(1, 100)"
 ```
 Expect: roughly equal bucket counts (~10% each).
+
+### Verify Weighted Picks
+```sh
+edg fuzz "set(['GB', 'US', 'FR'], [30, 60, 10])"
+```
+Expect: a per-value breakdown matching the weights (60% US, 30% GB, 10% FR).
 
 ### Check Null Rate
 ```sh

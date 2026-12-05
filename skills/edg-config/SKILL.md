@@ -69,7 +69,7 @@ Match user request features to example directories:
 | Distributed cluster | `cluster/` |
 | Vectors / embeddings | `vector/`, `embed/` |
 | Vector index recall | `vector_recall/` |
-| LLM structured generation | `llm/` |
+| LLM structured generation | `complete/`, `complete_array/` |
 | Expectations / CI | `expectations/` |
 | Invoice line items | `invoice_lines/` |
 | Custom functions edg doesn't ship | `plugins/` |
@@ -141,12 +141,16 @@ seed {
     `INSERT INTO users (email) __values__`
 
   fetch_users `SELECT id, email FROM users`
+  fetch_roles `SELECT id FROM roles`
 
-  # Junction (many-to-many with cardinality control)
-  # Use ~ as placeholder for FK args, other args are extra columns
-  junction user_roles(left: seed_users, right: seed_roles, left_key: id, right_key: id, min: 1, max: 3)
-    `INSERT INTO user_roles (user_id, role_id) __values__`
-    (user_id: ~, role_id: ~)
+  # Many-to-many: draw each side from its own captured dataset.
+  # Let the database drop collisions rather than trying to avoid them.
+  seed_user_roles(type: exec_batch, count: 30000, size: batch_size)
+    `INSERT INTO user_roles (user_id, role_id) __values__
+     ON CONFLICT DO NOTHING` (
+    user_id: ref('fetch_users').id,
+    role_id: ref('fetch_roles').id
+  )
 }
 
 init {
@@ -242,6 +246,36 @@ deseed, down, expect, mutate
 ```
 
 Repeats of the same block kind keep the order you write them in.
+
+### Splitting a config (include, import, pub)
+Both directives must appear before every declaration, and neither may reach outside the root config's directory. Circular references are an error.
+
+- `include 'shared.edg'` splices the file in as if you had typed it. Nothing is renamed, so `queries` and `stages` merge with what's already there and a name clash is a clash. Use it to share whole sections
+- `import 'catalog.edg'` namespaces instead, under the filename stem or an explicit alias: `import 'catalog.edg' as cat`. Reach in with the dotted name, `cat.batch_size`. Two imports resolving to the same namespace is an error
+- Only declarations marked `pub` cross an `import`. Everything else stays private to its file, which is the difference that makes `import` worth preferring for anything reused widely
+- `pub` applies to `let`, `expr`, `seq`, `object` and `ref`. Other declarations reject it
+
+```edg
+# catalog.edg
+pub let batch_size = 1000
+
+pub object product {
+  sku  = regex('[A-Z]{3}-[0-9]{4}')
+  name = gen('productname')
+}
+
+let internal_seed = 42
+```
+
+```edg
+# workload.edg
+import 'catalog.edg' as cat
+
+seed {
+  populate_product(type: exec_batch, count: 10000, size: cat.batch_size, object: cat.product)
+    `INSERT INTO product (sku, name) __values__`
+}
+```
 
 ### Targets
 - A `target` names one database the run drives. Omit targets entirely unless the workload genuinely needs more than one database: a config with no targets uses `--url`/`--driver` and is the normal case
@@ -726,6 +760,25 @@ Repeats of the same block kind keep the order you write them in.
   ```
 - `object:` works with batch inserts + `__values__` for bulk inserts using an object template
 
+### Totals over everything seed generated
+- `accum(source.field[, fn])` binds a running reduction over an object field or a seed query column, fed as the values are generated rather than read back from a dataset:
+  ```edg
+  object account {
+    balance = uniform.float(1.0, 1000.0, 2)
+  }
+
+  let total_balance = accum(account.balance)
+  let account_count = accum(account.balance, 'count')
+
+  # Or straight off a seed query, no object needed
+  let inline_total = accum(populate_account.balance)
+  ```
+- `fn` is `sum` (default), `count`, `min`, `max`, `mean`, `variance` or `stddev` - the reductions that hold fixed state, so no rows are kept. `median`, `percentile` and `distinct` can't stream and stay dataset aggregates
+- It's a binding form: `let total = accum(account.balance)` is fine, `let total = 1 + accum(account.balance)` is an error
+- The name reads as a plain number anywhere afterwards. A read taken mid-seed gives the running value, so put the query that reads it after the one that generates
+- Keyed by object: two seed queries over the same object both feed it. Keyed by query: only that query feeds it. A query's column names come from its named args or its `INSERT INTO t (...)` list - a query with neither can't be accumulated over, and a name that's both an object and a seed query is an error
+- Only seed feeds an accumulator; run reads the value frozen at the end of seed. `edg seed` and `edg run` are separate processes, so use `edg all` when a run query needs one - `edg run` alone warns and leaves it at zero
+
 ### Print (live aggregated stats)
 - The `print` option evaluates expressions each iteration and displays aggregated values:
   ```edg
@@ -760,7 +813,7 @@ Repeats of the same block kind keep the order you write them in.
 
 ### Trees (hierarchical and graph data)
 - A `tree` block expands into one `seed` query per level (`{name}_level_{n}`), wiring each level's parent reference to the level above. Use it for org charts, category trees, nested comments, dependency graphs
-- Required options: `levels` (row count per level), `id_column`, `parent_column`. The `parent_column` arg must be present in `args` as `~`, since edg overwrites it at every level
+- Required options: `levels` (row count per level), `id_column`, `parent_column`. Args must be named, and the `parent_column` must be among them. Its expression is a placeholder, conventionally `const(nil)`, because edg replaces it at every level
 - `dag: true` lets a node reference a parent from any prior level, not just the one directly above
 - `level_args` overrides args per level, keyed by level index: `{ level 0 { role: const('CEO') } }`
 - Ids generated client-side (`seq_global`, `uuid_v7`) are the default and need no `type`
@@ -771,7 +824,7 @@ Repeats of the same block kind keep the order you write them in.
      __values__
      RETURNING id` (
     name: gen('name'),
-    manager_id: ~
+    manager_id: const(nil)
   )
   ```
 - Write the returning clause yourself - edg never parses the SQL to find one, because drivers differ (`RETURNING` on pgx, `OUTPUT INSERTED` on mssql, unsupported on mysql). edg validates the rows that come back instead, and fails at the level whose statement returned nothing or omitted the `id_column`
@@ -1192,9 +1245,9 @@ Repeats of the same block kind keep the order you write them in.
   edg all --config workload.edg --url "$URL" --pause
   ```
 - Press enter or ctrl+c to carry on; teardown then runs as usual, from a fresh context, so resuming with ctrl+c doesn't skip it
-- The pause also ends when standard input does, so redirecting stdin from `/dev/null` tears down immediately rather than hanging a pipeline. A config with no `deseed` and no `down` never pauses
+- The pause also ends when standard input does, so redirecting stdin from `/dev/null` tears down immediately rather than hanging a pipeline. A config with no `deseed` and no `down` never prompts, since the summary is already printed and nothing is waiting to remove it
 - A multi-target `all` takes the same flag, pausing once before every target is torn down. Suggest `--pause` whenever the user wants to query the data themselves after a run, instead of telling them to drop the teardown sections from the config
-- Under `--tui` there is no prompt: the TUI holds its final frame with the clock frozen, and the status bar reads `[Enter/q] Deseed and down`. That pairing is what to suggest for screenshots of a finished run
+- Under `--tui` there is no prompt: the TUI holds its final frame with the clock frozen, and the status bar reads `[Enter/q] Deseed and down`. That pairing is what to suggest for screenshots of a finished run. It holds with no `deseed` and no `down` too, reading `[Enter/q] Exit` instead
 - The side-by-side TUI pauses the same way, so a multi-target `edg all --pause --tui` holds its comparison on screen once every target has finished, pausing once before all of them are torn down
 - `run` takes `--pause` too, but it tears nothing down, so there it only holds the TUI's final frame and needs `--tui`; the status bar reads `[Enter/q] Exit`. Without `--tui` it warns and does nothing. Suggest it for a step-by-step lifecycle (`up`/`seed`, then `run`, then `deseed`/`down` by hand) where the user wants to read the charts before moving on
 
@@ -1851,7 +1904,7 @@ edg workload tpcc all --driver pgx --url "$URL" -w 50 -d 10m
 - Each takes the whole lifecycle - `up`, `seed`, `run`, `deseed`, `reseed`, `down`, `all` - and picks the config matching `--driver` by itself. `--config` isn't needed and is ignored
 - Not every workload models every driver. A missing pair fails up front with `workload "tpcc" has no config for driver "redis"` rather than half-creating a schema. Redis only has `kv` and `ycsb`
 - Every normal flag works: `-w`, `-d`, `--rng-seed`, `--tui`, `--metrics-addr`, `--results`, the `--max-*` safety caps. `consistency` also takes `--no-atomic-tx`, which is the point of it - run it both ways and compare what anomalies appear
-- To customise one, copy the matching `.edg` out of the edg repo (`cmd/edg/workload/<name>/<driver>.edg`) and edit it as a normal config. There's no flag that dumps it
+- To customise one, copy the matching `.edg` out of the edg repo (`pkg/workload/<name>/<driver>.edg`) and edit it as a normal config. There's no flag that dumps it
 - SQLite allows one writer at a time, so a write-heavy workload on more than one worker needs WAL and a busy timeout in the URL: `file:tpcc.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate`
 
 ## Generating from an existing database

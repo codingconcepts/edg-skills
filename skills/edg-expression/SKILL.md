@@ -212,6 +212,9 @@ Requires `--complete-api-key` (or `EDG_COMPLETE_API_KEY`). Configure endpoint wi
 | `stddev(name, field)` | Population standard deviation of field (divides by N) |
 | `variance(name, field)` | Population variance of field |
 | `distinct(name, field)` | Count of distinct values |
+| `accum(source.field, fn)` | Running reduction over an object field or a seed query column, fed as seed generates values. Top-level `let` only. `fn` is `sum` (default), `count`, `min`, `max`, `mean`, `variance` or `stddev` |
+
+`accum()` is the one to reach for when the thing you want to total is generated rather than read back - `let total_balance = accum(account.balance)` holds every balance edg made, without keeping a single row. The source is an object's field or a seed query's column (`accum(populate_account.balance)`), so a config with its args written inline needs no object. It's a binding form, so it has to be the whole of a top-level `let`, never part of a larger expression. Only seed feeds it; the run section reads the value frozen at the end of seed, and `edg run` on its own (a separate process from `edg seed`) leaves it at zero and says so. `median`, `percentile` and `distinct` can't stream, so those stay dataset aggregates.
 
 Every aggregate (`sum`, `avg`, `min`, `max`, `median`, `stddev`, `variance`, `percentile`) also accepts a single-array form as well as `(dataset, field)`: `sum([1, 2, 3])`, `median(prices)`, `stddev(prices)`, `percentile(prices, 95)`. For `percentile` the `p` is always the last arg, so the array form takes 2 args and the dataset form takes 3. Non-numeric elements in an array are skipped. Empty input returns 0, including for `min`/`max`.
 
