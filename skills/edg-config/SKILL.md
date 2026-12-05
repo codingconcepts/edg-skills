@@ -2220,7 +2220,7 @@ seed {
 run {
   lookup_user
     `SELECT id, email, name FROM users WHERE id = $1`
-    (uniform_i(1, user_count))
+    (uniform.int(1, user_count))
 
   insert_user
     `INSERT INTO users (id, email, name) VALUES ($1, $2, $3)
@@ -2257,7 +2257,7 @@ seed {
 run {
   lookup_user
     `SELECT id, email, name FROM users WHERE id = $1`
-    (uniform_i(1, user_count))
+    (uniform.int(1, user_count))
 
   insert_user
     `INSERT INTO users (id, email, name) VALUES ($1, $2, $3)
